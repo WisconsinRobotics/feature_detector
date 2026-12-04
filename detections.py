@@ -6,6 +6,8 @@ Steps, in order:
     2. threshold   pixel is anomalous if smoothed score > T
     3. ground      optional: ignore the top of the frame (sky / horizon)
     4. boxes       connected regions -> merge fragments within `merge_px` -> drop regions under `min_area`
+    5. grow        optional (grow < 1): extend each box into connected pixels above grow * T,
+                   so it covers the whole object instead of just its hottest core
 T is not hand-picked: calibrate() chooses it from object-free frames so that only `fpr` (default 5%)
 of them produce any box. Recalibrate whenever the model or the camera changes.
 
@@ -38,27 +40,57 @@ def ground_mask(shape, horizon_frac=0.0):
     return g
 
 
-def boxes_from_mask(mask, score_map, min_area=30, merge_px=8, max_dets=10):
-    """Connected regions of `mask` -> detections, sorted by peak score (highest first)."""
-    m = mask.astype(np.uint8)
-    # dilate before labelling so pieces of one object a few pixels apart become one region
-    lab_src = cv2.dilate(m, np.ones((merge_px, merge_px), np.uint8)) if merge_px > 1 else m
-    n, lab = cv2.connectedComponents(lab_src, connectivity=8)
-    dets = []
+def _label(m, merge_px):
+    """Connected components after a merge_px dilation (pieces a few px apart count as one region)."""
+    m = m.astype(np.uint8)
+    src = cv2.dilate(m, np.ones((merge_px, merge_px), np.uint8)) if merge_px > 1 else m
+    return cv2.connectedComponents(src, connectivity=8)
+
+
+def _det(reg, score_map):
+    ys, xs = np.nonzero(reg)
+    vals = score_map[ys, xs]
+    j = int(vals.argmax())
+    return dict(box=(int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1),
+                center=(float(xs.mean()), float(ys.mean())),
+                peak_xy=(int(xs[j]), int(ys[j])),
+                score=float(vals[j]), mean=float(vals.mean()), area=int(reg.sum()))
+
+
+def boxes_from_mask(mask, score_map, min_area=30, merge_px=8, max_dets=10, low=None, max_grow=8.0,
+                    return_regions=False):
+    """
+    Connected regions of `mask` -> detections, sorted by peak score (highest first).
+    low: optional bool mask of weaker pixels (score > grow * T). Each kept region grows into the weaker
+         pixels connected to it, so the box covers the whole object, not just its hottest core.
+         Growing never creates a detection (only kept regions grow; regions that touch merge),
+         so the false-alarm rate from calibrate() still holds.
+    max_grow: if a region would grow to more than max_grow x its size, it is bleeding into the terrain;
+         keep it ungrown.
+    """
+    n, lab = _label(mask, merge_px)
+    seeds = np.zeros(mask.shape, bool)
+    regions = []
     for i in range(1, n):
         reg = (lab == i) & mask                      # measure only the real (undilated) pixels
-        area = int(reg.sum())
-        if area < min_area:
-            continue
-        ys, xs = np.nonzero(reg)
-        vals = score_map[ys, xs]
-        j = int(vals.argmax())
-        dets.append(dict(box=(int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1),
-                         center=(float(xs.mean()), float(ys.mean())),
-                         peak_xy=(int(xs[j]), int(ys[j])),
-                         score=float(vals[j]), mean=float(vals.mean()), area=area))
-    dets.sort(key=lambda d: -d["score"])
-    return dets[:max_dets]
+        if reg.sum() >= min_area:
+            regions.append(reg)
+            seeds |= reg
+    if low is not None and regions:
+        grown_src = low | seeds
+        n2, lab2 = _label(grown_src, merge_px)
+        regions = []
+        for i in np.unique(lab2[seeds]):
+            comp = lab2 == i
+            seed_part = comp & seeds
+            grown = comp & grown_src
+            regions.append(grown if grown.sum() <= max_grow * seed_part.sum() else seed_part)
+    dets = [(_det(r, score_map), r) for r in regions]
+    dets.sort(key=lambda dr: -dr[0]["score"])
+    dets = dets[:max_dets]
+    if return_regions:
+        return [d for d, _ in dets], [r for _, r in dets]
+    return [d for d, _ in dets]
 
 
 def _rescale(dets, mask, out_size):
@@ -74,18 +106,31 @@ def _rescale(dets, mask, out_size):
     return dets, mask
 
 
-def detect_objects(amap, thr, ground=None, smooth_k=9, min_area=30, merge_px=8, max_dets=10, out_size=None):
+def detect_objects(amap, thr, ground=None, smooth_k=9, min_area=30, merge_px=8, max_dets=10, out_size=None,
+                   grow=1.0, max_grow=8.0):
     """
     amap: (H, W) float anomaly map. thr: threshold from calibrate().
     ground: optional bool (H, W) search mask, same shape as amap.
     out_size: optional (H, W) to return boxes AND mask in another resolution (e.g. the camera's).
-    Returns (dets, mask). min_area / merge_px are in amap pixels and must match calibration.
+    grow: < 1 turns on region growing: each detection extends into connected pixels above grow * thr
+          (e.g. 0.85). 1.0 = off. Does not change which frames get a box, so no recalibration needed.
+    Returns (dets, mask). With grow < 1, mask is the union of the grown detections.
+    min_area / merge_px are in amap pixels and must match calibration.
     """
     s = smooth(amap, smooth_k)
     mask = s > thr
     if ground is not None:
         mask &= ground
-    dets = boxes_from_mask(mask, s, min_area, merge_px, max_dets)
+    if grow < 1.0:
+        low = s > grow * thr
+        if ground is not None:
+            low &= ground
+        dets, regs = boxes_from_mask(mask, s, min_area, merge_px, max_dets, low, max_grow, return_regions=True)
+        mask = np.zeros_like(mask)
+        for r in regs:
+            mask |= r
+    else:
+        dets = boxes_from_mask(mask, s, min_area, merge_px, max_dets)
     if out_size is not None and tuple(out_size) != mask.shape:
         dets, mask = _rescale(dets, mask, out_size)
     return dets, mask

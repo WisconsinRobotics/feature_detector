@@ -5,6 +5,7 @@
   "min_area": 250,
   "merge_px": 8,
   "max_dets": 10,
+  "grow": 0.8,
   "n_clean_frames": 400,
   "clean_dir": "/Users/samarthlamba/Desktop/cs566 project/madmax_small/val",
   "weights": "/Users/samarthlamba/Desktop/cs566 project/model/ae_semisup_best.pt",

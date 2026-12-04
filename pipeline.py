@@ -16,6 +16,8 @@ URC detection pipeline: camera frame -> anomaly map (anomaly_detector.py) -> box
    boxes: list of dicts (box, center, peak_xy, score, mean, area), sorted by score
    mask:  bool HxW of detected pixels
    Both are in the input frame's own pixels.
+   Region growing (boxes cover whole objects): Detector("thresholds.json", grow=0.85),
+   or add "grow": 0.85 to thresholds.json, or --grow 0.85 on the command line. No recalibration needed.
 
 The map is computed at model resolution (576x768) and boxes/mask are scaled back to the frame size, so
 min_area / merge_px are in 576x768 pixels. All settings are saved in thresholds.json and reused by
@@ -53,9 +55,12 @@ def _map(rgb):
 
 
 class Detector:
-    def __init__(self, thresholds="thresholds.json"):
+    def __init__(self, thresholds="thresholds.json", grow=None, max_grow=None):
         with open(thresholds) as f:
             self.cfg = json.load(f)
+        # region growing: argument > thresholds.json > off
+        self.grow = grow if grow is not None else self.cfg.get("grow", 1.0)
+        self.max_grow = max_grow if max_grow is not None else self.cfg.get("max_grow", 8.0)
         if os.path.basename(self.cfg.get("weights", "")) != os.path.basename(WEIGHTS):
             print(f"WARNING: {thresholds} was calibrated for {self.cfg.get('weights')}, "
                   f"but anomaly_detector.py loads {WEIGHTS}. Recalibrate.")
@@ -67,7 +72,8 @@ class Detector:
             self._ground = D.ground_mask(amap.shape, self.cfg["horizon"])
         c = self.cfg
         return D.detect_objects(amap, c["thr"], self._ground, smooth_k=1, min_area=c["min_area"],
-                                merge_px=c["merge_px"], max_dets=c["max_dets"], out_size=rgb.shape[:2])
+                                merge_px=c["merge_px"], max_dets=c["max_dets"], out_size=rgb.shape[:2],
+                                grow=self.grow, max_grow=self.max_grow)
 
 
 def calibrate_cmd(a):
@@ -89,7 +95,7 @@ def calibrate_cmd(a):
 
 
 def detect_cmd(a):
-    det = Detector(a.thresholds)
+    det = Detector(a.thresholds, a.grow, a.max_grow)
     files = _files(a.input)
     assert files, f"no images at {a.input}"
     os.makedirs(a.out, exist_ok=True)
@@ -125,6 +131,9 @@ def main():
     d.add_argument("input")
     d.add_argument("--thresholds", default="thresholds.json")
     d.add_argument("--out", default="det_out")
+    d.add_argument("--grow", type=float, default=None,
+                   help="region growing: extend boxes into pixels above grow*T (e.g. 0.85; 1 = off)")
+    d.add_argument("--max-grow", type=float, default=None, help="max grown size / original size")
     a = ap.parse_args()
     calibrate_cmd(a) if a.cmd == "calibrate" else detect_cmd(a)
 
