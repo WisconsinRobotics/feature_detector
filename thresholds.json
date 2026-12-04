@@ -1,0 +1,16 @@
+{
+  "thr": 1.473713459047533,
+  "fpr": 0.05,
+  "horizon": 0.0,
+  "min_area": 30,
+  "merge_px": 8,
+  "max_dets": 10,
+  "n_clean_frames": 400,
+  "clean_dir": "/Users/samarthlamba/Desktop/cs566 project/madmax_small/val",
+  "weights": "/Users/samarthlamba/Desktop/cs566 project/model/ae_semisup_best.pt",
+  "map_size": [
+    576,
+    768
+  ],
+  "date": "2026-12-03 20:41"
+}
