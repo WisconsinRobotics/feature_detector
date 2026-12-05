@@ -27,7 +27,7 @@ class CatchUpHomographyTracker:
         max_corners_per_cell : int = 12,
         quality_level : float = 0.01, # CV default all corners below this thresh are rejected.
         min_distance : int = 3, # Between corners
-        lk_win_size : Tuple[int, int] = float(25, 25), # Window over which to compute flow
+        lk_win_size : Tuple[int, int] = (25, 25), # Window over which to compute flow
         lk_max_level : int = 4, # Image pyramids of downsampling for large motion
         fb_thresh : float = 1.5, # Forward backward error thresh in px
         ransac_thresh : float = 3, # Must have at least 3 points between the 2 images
