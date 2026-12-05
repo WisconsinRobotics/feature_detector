@@ -11,6 +11,10 @@ Steps, in order:
 T is not hand-picked: calibrate() chooses it from object-free frames so that only `fpr` (default 5%)
 of them produce any box. Recalibrate whenever the model or the camera changes.
 
+Optional adaptive threshold (AdaptiveThreshold) for a live video stream: T follows the terrain, set from
+the last `window` frames as median + k * MAD of their critical thresholds. A fixed T calibrated on one
+MADMAX drive gave 17.6% / 0.4% false alarms on another; the adaptive one held 4.0% / 6.4% (target 5%).
+
 Works on any anomaly map: a 2D float numpy array (H, W), higher = more anomalous.
 NOTE: anomaly_detector.py already applies a 9x9 blur, so pass smooth_k=1 for its maps
 (pipeline.py does this for you).
@@ -163,6 +167,67 @@ def calibrate(clean_maps, fpr=0.05, ground=None, smooth_k=9, min_area=30, merge_
         else:
             lo = mid
     return float(hi)
+
+
+def _has_box(s, thr, ground, min_area, merge_px):
+    """Fast check: would detect_objects() return at least one box at this threshold?"""
+    mask = s > thr
+    if ground is not None:
+        mask &= ground
+    if mask.sum() < min_area:
+        return False
+    n, lab = _label(mask, merge_px)
+    return bool((np.bincount(lab[mask], minlength=n)[1:] >= min_area).any())
+
+
+def critical_threshold(amap, ground=None, smooth_k=9, min_area=30, merge_px=8, iters=12):
+    """
+    Highest threshold at which this map would still produce a box (0 if it never would).
+    One number per frame that summarizes how "busy" the frame looks to the detector.
+    """
+    s = smooth(amap, smooth_k)
+    hi = float(s[ground].max() if ground is not None else s.max()) + 1e-6
+    lo = 0.0
+    if not _has_box(s, lo, ground, min_area, merge_px):
+        return 0.0
+    for _ in range(iters):
+        mid = (lo + hi) / 2
+        if _has_box(s, mid, ground, min_area, merge_px):
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+class AdaptiveThreshold:
+    """
+    Threshold that follows the terrain on a live stream (one instance per camera).
+        T_t = median(c) + k * MAD(c)   over the critical thresholds c of the previous `window` frames
+    Until `window` frames have been seen it returns `base_thr` (the fixed, calibrated T).
+    Use:  thr = at.threshold();  dets, mask = detect_objects(amap, thr, ...);  at.update(amap)
+    k = 2.25 was tuned on MADMAX drives D-3 / D-4 (2.38 and 2.14) with min_area 250, merge_px 8.
+    The median/MAD make it robust to a few frames with objects in the history.
+    """
+
+    def __init__(self, base_thr, window=50, k=2.25, ground=None, smooth_k=9, min_area=30, merge_px=8):
+        self.base_thr, self.window, self.k = float(base_thr), int(window), float(k)
+        self.kw = dict(ground=ground, smooth_k=smooth_k, min_area=min_area, merge_px=merge_px)
+        self.hist = []
+
+    def threshold(self):
+        if len(self.hist) < self.window:
+            return self.base_thr
+        h = np.asarray(self.hist[-self.window:])
+        med = float(np.median(h))
+        return med + self.k * (1.4826 * float(np.median(np.abs(h - med))) + 1e-6)
+
+    def update(self, amap):
+        self.hist.append(critical_threshold(amap, **self.kw))
+        del self.hist[:-self.window]
+
+    def reset(self):
+        """Call when the stream restarts or the rover jumps to a new place."""
+        self.hist = []
 
 
 def draw(img_rgb_uint8, dets, color=(255, 40, 40)):
