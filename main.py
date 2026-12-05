@@ -73,6 +73,7 @@ def draw_tracked(
         max(1, t),
         cv2.LINE_AA,
     )
+    return out
 
 def main():
     in_path = Path(INPUT_FILE_PATH)
