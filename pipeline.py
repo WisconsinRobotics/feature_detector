@@ -16,8 +16,15 @@ URC detection pipeline: camera frame -> anomaly map (anomaly_detector.py) -> box
    boxes: list of dicts (box, center, peak_xy, score, mean, area), sorted by score
    mask:  bool HxW of detected pixels
    Both are in the input frame's own pixels.
-   Region growing (boxes cover whole objects): Detector("thresholds.json", grow=0.85),
-   or add "grow": 0.85 to thresholds.json, or --grow 0.85 on the command line. No recalibration needed.
+   Region growing (boxes cover whole objects): "grow": 0.8 in thresholds.json (or Detector(..., grow=0.8),
+   or --grow 0.8). No recalibration needed.
+
+4) Live video on the rover: turn on the adaptive threshold, so T follows the terrain:
+       det = Detector("thresholds.json", adaptive=True)     # or "adaptive": true in thresholds.json
+       for frame in stream: boxes, mask = det(frame)       # det.thr = threshold used on this frame
+   Uses the fixed T for the first 50 frames, then median + k*MAD of the last 50 frames.
+   Only for consecutive frames from one camera: leave it off for folders of unrelated images.
+   det.reset() when the stream restarts.
 
 The map is computed at model resolution (576x768) and boxes/mask are scaled back to the frame size, so
 min_area / merge_px are in 576x768 pixels. All settings are saved in thresholds.json and reused by
@@ -33,7 +40,11 @@ import numpy as np
 from PIL import Image
 
 import detections as D
-from anomaly_detector import WEIGHTS, anomaly_map
+
+# Which model makes the maps. Default: Aarav's v6 (anomaly_detector.py).
+# To compare models: AD_MODULE=anomaly_detector_old python3 pipeline.py ...
+_AD = __import__(os.environ.get("AD_MODULE", "anomaly_detector"))
+WEIGHTS, anomaly_map = _AD.WEIGHTS, _AD.anomaly_map
 
 EXTS = (".png", ".jpg", ".jpeg")
 
@@ -55,9 +66,12 @@ def _map(rgb):
 
 
 class Detector:
-    def __init__(self, thresholds="thresholds.json", grow=None, max_grow=None):
+    def __init__(self, thresholds="thresholds.json", grow=None, max_grow=None, adaptive=None):
         with open(thresholds) as f:
             self.cfg = json.load(f)
+        self.adaptive = adaptive if adaptive is not None else self.cfg.get("adaptive", False)
+        self._at = None
+        self.thr = self.cfg["thr"]
         # region growing: argument > thresholds.json > off
         self.grow = grow if grow is not None else self.cfg.get("grow", 1.0)
         self.max_grow = max_grow if max_grow is not None else self.cfg.get("max_grow", 8.0)
@@ -71,9 +85,21 @@ class Detector:
         if self._ground is None or self._ground.shape != amap.shape:
             self._ground = D.ground_mask(amap.shape, self.cfg["horizon"])
         c = self.cfg
-        return D.detect_objects(amap, c["thr"], self._ground, smooth_k=1, min_area=c["min_area"],
-                                merge_px=c["merge_px"], max_dets=c["max_dets"], out_size=rgb.shape[:2],
-                                grow=self.grow, max_grow=self.max_grow)
+        if self.adaptive and self._at is None:
+            self._at = D.AdaptiveThreshold(c["thr"], c.get("adaptive_window", 50), c.get("adaptive_k", 2.25),
+                                           self._ground, smooth_k=1, min_area=c["min_area"], merge_px=c["merge_px"])
+        self.thr = self._at.threshold() if self.adaptive else c["thr"]
+        out = D.detect_objects(amap, self.thr, self._ground, smooth_k=1, min_area=c["min_area"],
+                               merge_px=c["merge_px"], max_dets=c["max_dets"], out_size=rgb.shape[:2],
+                               grow=self.grow, max_grow=self.max_grow)
+        if self.adaptive:
+            self._at.update(amap)
+        return out
+
+    def reset(self):
+        """Forget the adaptive threshold's history (new stream / new place)."""
+        if self._at is not None:
+            self._at.reset()
 
 
 def calibrate_cmd(a):
@@ -95,7 +121,7 @@ def calibrate_cmd(a):
 
 
 def detect_cmd(a):
-    det = Detector(a.thresholds, a.grow, a.max_grow)
+    det = Detector(a.thresholds, a.grow, a.max_grow, a.adaptive or None)
     files = _files(a.input)
     assert files, f"no images at {a.input}"
     os.makedirs(a.out, exist_ok=True)
@@ -108,7 +134,7 @@ def detect_cmd(a):
         stem = os.path.splitext(os.path.basename(f))[0]
         Image.fromarray(D.draw(rgb, boxes)).save(os.path.join(a.out, f"{stem}_boxes.jpg"), quality=90)
         results[stem] = boxes
-        print(f"{stem}: {len(boxes)} box(es), {ms:.0f} ms" +
+        print(f"{stem}: {len(boxes)} box(es), {ms:.0f} ms" + (f", T={det.thr:.3f}" if det.adaptive else "") +
               "".join(f"\n    box {d['box']}  center ({d['center'][0]:.0f}, {d['center'][1]:.0f})  "
                       f"score {d['score']:.3f}" for d in boxes))
     with open(os.path.join(a.out, "results.json"), "w") as fh:
@@ -134,6 +160,8 @@ def main():
     d.add_argument("--grow", type=float, default=None,
                    help="region growing: extend boxes into pixels above grow*T (e.g. 0.85; 1 = off)")
     d.add_argument("--max-grow", type=float, default=None, help="max grown size / original size")
+    d.add_argument("--adaptive", action="store_true",
+                   help="adaptive threshold: only for a folder of CONSECUTIVE frames from one drive (sorted by name)")
     a = ap.parse_args()
     calibrate_cmd(a) if a.cmd == "calibrate" else detect_cmd(a)
 
